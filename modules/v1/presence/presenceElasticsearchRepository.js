@@ -8,8 +8,11 @@ const INDEX_PATTERN = `${INDEX_PREFIX}-*`
 const TEMPLATE_NAME = INDEX_PREFIX
 const WIB_OFFSET_MS = 7 * 60 * 60 * 1000
 
-const keyword = { type: 'keyword' }
-const searchableKeyword = { type: 'keyword', fields: { text: { type: 'text' } } }
+// Visualisasi Kibana yang sudah ada (dashboard di pigaru.site) memakai field
+// `<nama>.keyword` dari mapping dinamis lama, jadi sub-field `.keyword`
+// dipertahankan. Kode server memakai field root.
+const keyword = { type: 'keyword', fields: { keyword: { type: 'keyword' } } }
+const searchableKeyword = { type: 'text', fields: { keyword: { type: 'keyword', ignore_above: 256 } } }
 const date = { type: 'date' }
 
 // Nama field (termasuk "userGander" dan "userisMuballigh") dipertahankan

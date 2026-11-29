@@ -273,9 +273,39 @@ presenceRepository.queryStream = async (filters) => {
     }
 }
 
-presenceRepository.getEventPresence = async (eventId, userId) => {
+const WIB_OFFSET_MS = 7 * 60 * 60 * 1000
+
+// Dokumen OLAP absensi (satu baris = satu absensi generus) untuk Elasticsearch.
+// - Posisi GENERUS dipilih satu per user (aktif dulu, lalu isMain, lalu terbaru)
+//   supaya user dengan beberapa posisi tidak menghasilkan baris ganda.
+// - Kegiatan yang sudah dihapus (soft delete) tidak ikut.
+// - Paginasi keyset di (eventId, userId) supaya aman untuk reindex data besar.
+presenceRepository.findOlapDocuments = async (filters = {}) => {
+    const { eventId, userId, year, afterEventId, afterUserId, limit = 1000 } = filters
+    const conditions = ['e."deletedAt" IS NULL']
+    const replacements = { limit: Number(limit) }
+
+    if (eventId) {
+        conditions.push('p."eventId" = :eventId')
+        replacements.eventId = eventId
+    }
+    if (userId) {
+        conditions.push('p."userId" = :userId')
+        replacements.userId = userId
+    }
+    if (year) {
+        conditions.push('e."startDate" >= :startFrom AND e."startDate" < :startTo')
+        replacements.startFrom = Date.UTC(Number(year), 0, 1) - WIB_OFFSET_MS
+        replacements.startTo = Date.UTC(Number(year) + 1, 0, 1) - WIB_OFFSET_MS
+    }
+    if (afterEventId !== undefined && afterUserId !== undefined) {
+        conditions.push('(p."eventId", p."userId") > (:afterEventId, :afterUserId)')
+        replacements.afterEventId = afterEventId
+        replacements.afterUserId = afterUserId
+    }
+
     return db.query(`
-        SELECT 
+        SELECT
             p."userId",
             p."eventId",
             p."status" "presenceStatus",
@@ -292,9 +322,9 @@ presenceRepository.getEventPresence = async (eventId, userId) => {
             CASE u.sex
                 WHEN 1 THEN 'L'
                 WHEN 0 THEN 'P'
-            END as "userGander",
+            END AS "userGander",
             u."isMuballigh" "userisMuballigh",
-            
+
             CASE s."grade"
                 WHEN 0 THEN 'Paud/TK'
                 WHEN 1 THEN 'CR1'
@@ -313,23 +343,65 @@ presenceRepository.getEventPresence = async (eventId, userId) => {
                 WHEN 14 THEN 'PN2'
                 WHEN 15 THEN 'PN3'
                 WHEN 16 THEN 'PN4'
-            END as "userGrade",
-            
+            END AS "userGrade",
+
             o."name" "PPK",
-            oa."name" "PPD"
+            oa."name" "PPD",
+
+            CASE
+                WHEN p."groupId" IS NULL THEN 0
+                ELSE (
+                    SELECT COUNT(*)::int FROM presences pg
+                    WHERE pg."userId" = p."userId" AND pg."groupId" = p."groupId" AND pg.status = 'HADIR'
+                )
+            END AS "totalPresenceGroupEvent"
         FROM presences p
-        LEFT JOIN events e ON p."eventId" = e.id
-        LEFT JOIN users u ON p."userId" = u.id
+        JOIN events e ON p."eventId" = e.id
+        JOIN users u ON p."userId" = u.id
         LEFT JOIN students s ON u.id = s."userId"
-        LEFT JOIN "usersPositions" up ON u.id = up."userId"
-        LEFT JOIN positions pos ON up."positionId" = pos.id
-        LEFT JOIN organizations o ON pos."organizationId" = o.id
-        LEFT JOIN organizations oa ON pos."ancestorOrgId" = oa.id
-        WHERE p."eventId" = :eventId AND p."userId" = :userId AND pos."type" = 'GENERUS';
+        JOIN LATERAL (
+            SELECT pos."organizationId", pos."ancestorOrgId"
+            FROM "usersPositions" up
+            JOIN positions pos ON up."positionId" = pos.id
+            WHERE up."userId" = p."userId" AND pos."type" = 'GENERUS'
+            ORDER BY (up."deletedAt" IS NULL) DESC, up."isMain" DESC NULLS LAST, up."createdAt" DESC NULLS LAST
+            LIMIT 1
+        ) gp ON TRUE
+        LEFT JOIN organizations o ON gp."organizationId" = o.id
+        LEFT JOIN organizations oa ON gp."ancestorOrgId" = oa.id
+        WHERE ${conditions.join(' AND ')}
+        ORDER BY p."eventId", p."userId"
+        LIMIT :limit
     `, {
-        replacements: { eventId, userId },
-        type: QueryTypes.SELECT
+        replacements,
+        type: QueryTypes.SELECT,
     })
 }
+
+presenceRepository.iterateOlapDocuments = async function* (filters = {}, batchSize = 1000) {
+    let cursor = {}
+    while (true) {
+        const rows = await presenceRepository.findOlapDocuments({ ...filters, ...cursor, limit: batchSize })
+        if (!rows.length) return
+        yield rows
+        if (rows.length < batchSize) return
+        const last = rows[rows.length - 1]
+        cursor = { afterEventId: last.eventId, afterUserId: last.userId }
+    }
+}
+
+presenceRepository.findEventYears = async () => {
+    const rows = await db.query(`
+        SELECT DISTINCT EXTRACT(YEAR FROM to_timestamp(("startDate" + :offset) / 1000.0) AT TIME ZONE 'UTC')::int AS year
+        FROM events
+        WHERE "deletedAt" IS NULL AND "startDate" IS NOT NULL
+        ORDER BY year
+    `, {
+        replacements: { offset: WIB_OFFSET_MS },
+        type: QueryTypes.SELECT,
+    })
+    return rows.map((row) => row.year)
+}
+
 
 module.exports = presenceRepository

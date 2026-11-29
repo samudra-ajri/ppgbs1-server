@@ -5,6 +5,7 @@ const { throwError } = require('../../../utils/errorUtils')
 const presenceRepository = require('./presenceRepository')
 const presenceStatusConstant = require('../../../constants/presenceStatusConstant')
 const presenceElasticsearchRepository = require('./presenceElasticsearchRepository')
+const { runInBackground } = require('../../../utils/elasticsearchUtils')
 
 const presenceService = {}
 
@@ -33,22 +34,37 @@ presenceService.create = async (payload) => {
         eventGroupId: foundEventDetail.groupId,
     }
     await presenceRepository.insertPresence(data)
-    const [eventPresence] = await presenceRepository.getEventPresence(eventId, foundUserId)
-    const totalPresenceGroupEvent = await countPresenceGroupEvent(foundUserId, foundEventDetail.groupId)
-
-    if (presence) {
-        data.totalPresenceGroupEvent = totalPresenceGroupEvent
-        presenceElasticsearchRepository.updatePresenceStatus(data)
-    } else {
-        eventPresence.totalPresenceGroupEvent = totalPresenceGroupEvent
-        presenceElasticsearchRepository.insert(eventPresence)
-    }
+    syncOlapPresence(eventId, foundUserId, foundEventDetail.groupId)
 }
 
 const countPresenceGroupEvent = async (userId, eventGroupId) => {
     if (!eventGroupId) return 0
     const presenceGroup = await presenceRepository.findPresenceGroup(userId, eventGroupId)
     return presenceGroup?.length ?? 0
+}
+
+// Dokumen ditulis ulang utuh dari Postgres (bukan di-patch sebagian) supaya
+// isi Elasticsearch selalu sama dengan sumber datanya.
+const syncOlapPresence = (eventId, userId, eventGroupId) => {
+    if (!presenceElasticsearchRepository.isEnabled()) return
+    runInBackground('presence-upsert', async () => {
+        const [document] = await presenceRepository.findOlapDocuments({ eventId, userId, limit: 1 })
+        await presenceElasticsearchRepository.upsert(document)
+        if (document && eventGroupId) {
+            await presenceElasticsearchRepository.updateGroupTotal(userId, eventGroupId, document.totalPresenceGroupEvent)
+        }
+    })
+}
+
+const syncOlapPresenceDeletion = (eventId, userId, eventGroupId) => {
+    if (!presenceElasticsearchRepository.isEnabled()) return
+    runInBackground('presence-delete', async () => {
+        await presenceElasticsearchRepository.deleteOne(eventId, userId)
+        if (eventGroupId) {
+            const total = await countPresenceGroupEvent(userId, eventGroupId)
+            await presenceElasticsearchRepository.updateGroupTotal(userId, eventGroupId, total)
+        }
+    })
 }
 
 presenceService.getPresences = async (filters, page, pageSize) => {
@@ -75,11 +91,12 @@ presenceService.delete = async (session, eventId, userId) => {
         const presence = await presenceRepository.findPresence(userId, eventId)
         if (session.position.type !== positionTypesConstant.ADMIN && session.id !== Number(presence.createdBy)) throwError(event.message.failed.unauthorized, 403)
         await presenceRepository.deletePresence(eventId, userId)
-        presenceElasticsearchRepository.deletePresence(eventId, userId)
+        syncOlapPresenceDeletion(eventId, userId, presence.groupId)
     } else {
         // delete by session logic
+        const presence = await presenceRepository.findPresence(session.id, eventId)
         await presenceRepository.deletePresence(eventId, session.id)
-        presenceElasticsearchRepository.deletePresence(eventId, session.id)
+        syncOlapPresenceDeletion(eventId, session.id, presence?.groupId)
     }
 
 }
@@ -127,11 +144,7 @@ presenceService.update = async (data) => {
     const presence = await presenceRepository.findPresence(userId, eventId)
     if (!presence) throwError(event.message.failed.notFound, 404)
     await presenceRepository.update(data)
-
-    const totalPresenceGroupEvent = await countPresenceGroupEvent(userId, presence.groupId)
-    data.totalPresenceGroupEvent = totalPresenceGroupEvent
-    data.eventGroupId = presence.groupId
-    presenceElasticsearchRepository.updatePresenceStatus(data)
+    syncOlapPresence(eventId, userId, presence.groupId)
 }
 
 const excelDateTimeOptions = {

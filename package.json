@@ -11,6 +11,7 @@
     "seed:all": "npx sequelize-cli db:seed:all",
     "seed:run": "npx sequelize-cli db:seed --seed=$npm_config_seed",
     "start:dev": "nodemon server.js",
+    "es:reindex-presences": "node scripts/reindexPresenceOlap.js",
     "test": "echo \"Error: no test specified\" && exit 1"
   },
   "repository": {

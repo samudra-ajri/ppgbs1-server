@@ -1,7 +1,9 @@
 const eventConstant = require('../../../constants/eventConstant')
 const { throwError } = require('../../../utils/errorUtils')
-const eventElasticsearchRepository = require('./eventElasticsearchRepository')
+const { runInBackground } = require('../../../utils/elasticsearchUtils')
 const eventRepository = require('./eventRepository')
+const presenceRepository = require('../presence/presenceRepository')
+const presenceElasticsearchRepository = require('../presence/presenceElasticsearchRepository')
 
 const eventService = {}
 
@@ -22,8 +24,13 @@ eventService.createEvent = async ({ session, payload }) => {
     }
     
     const eventId = await eventRepository.insertEvent(data)
-    const eventPresences = await eventRepository.getEventPresences(eventId)
-    if (eventPresences.length) eventElasticsearchRepository.bulkEventPresence(eventPresences)
+    if (presenceElasticsearchRepository.isEnabled()) {
+        runInBackground('event-presences-bulk-upsert', async () => {
+            for await (const rows of presenceRepository.iterateOlapDocuments({ eventId })) {
+                await presenceElasticsearchRepository.bulkUpsert(rows)
+            }
+        })
+    }
 }
 
 eventService.deleteEvent = async (session, id) => {
@@ -31,7 +38,9 @@ eventService.deleteEvent = async (session, id) => {
     const foundEvent = await eventRepository.findById(session, id)
     if (!foundEvent || Number(foundEvent.createdBy) !== session.id) throwError(event.message.failed.notFound, 404)
     await eventRepository.deleteEvent(session.id, id)
-    eventElasticsearchRepository.deleteEventPresence(id)
+    if (presenceElasticsearchRepository.isEnabled()) {
+        runInBackground('event-presences-delete', () => presenceElasticsearchRepository.deleteByEvent(id))
+    }
 }
 
 eventService.getEvents = async (session, filters, search, page, pageSize, order) => {

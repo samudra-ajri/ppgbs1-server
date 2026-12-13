@@ -42,6 +42,13 @@ authMiddleware.admin = asyncHandler(async (req, res, next) => {
     next()
 })
 
+// Admin dengan akses penuh maupun viewer (hanya baca), mis. untuk dashboard eksekutif.
+authMiddleware.adminOrViewer = asyncHandler(async (req, res, next) => {
+    const { position } = req.auth.data
+    if (position?.type !== positionTypesConstant.ADMIN) throwError(event.message.failed.unauthenticated, 401)
+    next()
+})
+
 authMiddleware.teacher = asyncHandler(async (req, res, next) => {
     const { position, access } = req.auth.data
     

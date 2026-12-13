@@ -782,6 +782,41 @@ const eventConstant = {
 			},
 		},
 	},
+	dashboard: {
+		presence: {
+			event: 'dashboard-presence',
+			message: {
+				success: 'berhasil.',
+				failed: {
+					invalidData: 'data parameter tidak valid.',
+					invalidDate: 'tanggal tidak valid (format YYYY-MM-DD, maksimal 3 tahun).',
+					unavailable: 'data dashboard sedang tidak tersedia.',
+				},
+			},
+		},
+		presenceGenerus: {
+			event: 'dashboard-presence-generus',
+			message: {
+				success: 'berhasil.',
+				failed: {
+					invalidData: 'data parameter tidak valid.',
+					invalidDate: 'tanggal tidak valid (format YYYY-MM-DD, maksimal 3 tahun).',
+					unavailable: 'data dashboard sedang tidak tersedia.',
+				},
+			},
+		},
+		presenceEvents: {
+			event: 'dashboard-presence-events',
+			message: {
+				success: 'berhasil.',
+				failed: {
+					invalidData: 'data parameter tidak valid.',
+					invalidDate: 'tanggal tidak valid (format YYYY-MM-DD, maksimal 3 tahun).',
+					unavailable: 'data dashboard sedang tidak tersedia.',
+				},
+			},
+		},
+	},
 }
 
 module.exports = eventConstant

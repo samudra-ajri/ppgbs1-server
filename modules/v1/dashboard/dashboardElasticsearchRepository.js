@@ -54,6 +54,7 @@ const GRADE_GROUPS = {
     pn: ['PN1', 'PN2', 'PN3', 'PN4'],
 }
 const generusAgg = { cardinality: { field: 'userId' } }
+const eventsAgg = { cardinality: { field: 'eventId' } }
 const gradeGroupFilters = Object.fromEntries(Object.entries(GRADE_GROUPS).map(([id, grades]) => [id, { terms: { userGrade: grades } }]))
 
 const organizationMetrics = {
@@ -80,15 +81,15 @@ dashboardElasticsearchRepository.presenceOverview = async (filters, options) => 
             // garis tren per jenjang
             aggs: { status: statusAgg, byGradeGroup: { filters: { filters: gradeGroupFilters }, aggs: { status: statusAgg } } },
         },
-        byGrade: { terms: { field: 'userGrade', size: 30 }, aggs: { status: statusAgg, generus: generusAgg } },
+        byGrade: { terms: { field: 'userGrade', size: 30 }, aggs: { status: statusAgg, generus: generusAgg, events: eventsAgg } },
         byGradeGroup: {
             filters: {
                 filters: gradeGroupFilters,
                 other_bucket_key: 'other',
             },
-            aggs: { generus: generusAgg },
+            aggs: { generus: generusAgg, events: eventsAgg },
         },
-        byGender: { terms: { field: 'userGander', size: 5 }, aggs: { status: statusAgg, generus: generusAgg } },
+        byGender: { terms: { field: 'userGander', size: 5 }, aggs: { status: statusAgg, generus: generusAgg, events: eventsAgg } },
     }
 
     // Per desa, dan per kelompok di dalam desanya (nama kelompok bisa sama di desa berbeda).

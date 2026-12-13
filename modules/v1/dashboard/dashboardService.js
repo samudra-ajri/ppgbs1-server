@@ -168,8 +168,8 @@ dashboardService.getPresenceDashboard = async (session, params) => {
     const views = organizationViewsFor(scope)
     const heatmapInterval = heatmapIntervalFor(period.startDate, period.endDate)
 
-    // Versi kunci cache dinaikkan setiap bentuk respons berubah (v7: heatmap kelompok).
-    const cacheKey = makeRedisKey('dashboard-presence-v7', {
+    // Versi kunci cache dinaikkan setiap bentuk respons berubah (v8: jumlah kegiatan per jenjang & jenis kelamin).
+    const cacheKey = makeRedisKey('dashboard-presence-v8', {
         ...scope, ppdIn: scope.ppdIn?.join('|'), ...period, grade: params.grade?.join('|'), eventLevel: params.eventLevel?.join('|'), interval,
     })
 
@@ -214,6 +214,9 @@ dashboardService.getPresenceDashboard = async (session, params) => {
             // generus unik per jenjang: { cr: 120, pr: 80, rm: 64, pn: 51, other: 0 }
             generusByGradeGroup: Object.fromEntries(Object.entries(current.byGradeGroup?.buckets ?? {})
                 .map(([id, bucket]) => [id, bucket.generus?.value ?? 0])),
+            // kegiatan unik per jenjang (kegiatan yang sama bisa diikuti beberapa kelas)
+            eventsByGradeGroup: Object.fromEntries(Object.entries(current.byGradeGroup?.buckets ?? {})
+                .map(([id, bucket]) => [id, bucket.events?.value ?? 0])),
             byGender: withPreviousRate(bucketRows(current.byGender, 'gender'), bucketRows(before.byGender, 'gender'), (row) => row.gender),
             generatedAt: new Date().toISOString(),
         }

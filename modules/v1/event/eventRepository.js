@@ -133,6 +133,21 @@ const filtersQuery = (session, filters) => {
     filter += filterBySession(session)
     filter += filterByGroupId(filters)
     filter += filterByIsGroupHead(filters)
+    filter += filterByDateRange(filters)
+    return filter
+}
+
+// events overlapping [endAfter, startBefore] (epoch ms), e.g. today's events
+const filterByDateRange = (filters) => {
+    let filter = ''
+    const startBefore = Number(filters.startBefore)
+    const endAfter = Number(filters.endAfter)
+    if (filters.startBefore && Number.isFinite(startBefore)) filter += `
+        AND events."startDate" <= ${Math.trunc(startBefore)}
+    `
+    if (filters.endAfter && Number.isFinite(endAfter)) filter += `
+        AND events."endDate" >= ${Math.trunc(endAfter)}
+    `
     return filter
 }
 

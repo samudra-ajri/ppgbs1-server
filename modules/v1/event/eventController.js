@@ -26,7 +26,7 @@ eventController.create = asyncHandler(async (req, res) => {
 // @access  Protect
 eventController.list = asyncHandler(async (req, res) => {
     req.event = eventConstant.event.list.event
-    const { organizationIds, roomId, groupId, isGroupHead } = req.query
+    const { organizationIds, roomId, groupId, isGroupHead, startBefore, endAfter, sort } = req.query
     const { search } = req.query
     const page = req.query.page || 1
     const pageSize = req.query.pageSize || 20
@@ -36,9 +36,13 @@ eventController.list = asyncHandler(async (req, res) => {
         roomId,
         groupId,
         isGroupHead,
+        startBefore,
+        endAfter,
     }
+    // whitelist only: the value goes straight into ORDER BY
+    const order = sort === 'startDateAsc' ? `"startDate" ASC` : undefined
 
-    const { data, total } = await eventService.getEvents(session, filters, search, page, pageSize)
+    const { data, total } = await eventService.getEvents(session, filters, search, page, pageSize, order)
     const metadata = paginate({ page, pageSize, count: data.length, totalCount: total[0].count })
     res.json({ ...metadata, data })
     logger({ req, status: loggerStatusConstant.SUCCESS })

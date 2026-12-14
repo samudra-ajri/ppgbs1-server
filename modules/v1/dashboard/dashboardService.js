@@ -302,7 +302,7 @@ dashboardService.getPresenceEvents = async (session, params) => {
     const period = { startDate: params.startDate, endDate: params.endDate }
     const options = { sort: params.sort, page: params.page, size: params.size }
 
-    const cacheKey = makeRedisKey('dashboard-presence-events', {
+    const cacheKey = makeRedisKey('dashboard-presence-events-v2', {
         ...scope, ppdIn: scope.ppdIn?.join('|'), ...period, grade: params.grade?.join('|'), eventLevel: params.eventLevel?.join('|'), ...options,
     })
 
@@ -338,11 +338,24 @@ dashboardService.getPresenceEvents = async (session, params) => {
         })
         const total = result.total?.value ?? 0
 
+        // Rekap per penyelenggara: tingkat yang tidak dipilih di filter tidak ditampilkan;
+        // "other" (nama organisasi tanpa awalan tingkat) hanya kalau ada isinya.
+        const levelBuckets = result.byLevel?.buckets ?? {}
+        const shownLevels = params.eventLevel ?? dashboardElasticsearchRepository.EVENT_LEVELS
+        const byLevel = [...shownLevels, 'other']
+            .map((level) => ({
+                level,
+                events: levelBuckets[level]?.events?.value ?? 0,
+                ...summarize(levelBuckets[level]?.status),
+            }))
+            .filter((row) => row.level !== 'other' || row.events > 0)
+
         return {
             scope: { level: scope.level, ppd: scope.ppd ?? null, ppk: scope.ppk ?? null, grade: params.grade ?? null, eventLevel: params.eventLevel ?? null },
             period,
             ...options,
             total,
+            byLevel,
             hasNextPage: options.page * options.size < total && data.length === options.size,
             data,
             generatedAt: new Date().toISOString(),

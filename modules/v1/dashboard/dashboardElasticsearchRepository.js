@@ -261,6 +261,11 @@ dashboardElasticsearchRepository.presenceGenerusProfiles = async (filters, userI
 // Kegiatan di periode & cakupan dengan rekap kehadiran generus (yang lolos filter wilayah/kelas).
 // sort: 'latest' = tanggal kegiatan terbaru dulu, 'asc' / 'desc' = persentase hadir.
 // Info kegiatan (nama, penyelenggara) diambil terpisah hanya untuk halaman itu.
+// Tingkat penyelenggara diambil dari awalan nama organisasinya ("PPG ...", "PPD ...", "PPK ...").
+const EVENT_LEVELS = ['PPG', 'PPD', 'PPK']
+dashboardElasticsearchRepository.EVENT_LEVELS = EVENT_LEVELS
+const eventLevelFilters = Object.fromEntries(EVENT_LEVELS.map((level) => [level, { prefix: { eventOrganizationName: `${level} ` } }]))
+
 const EVENT_SORTS = {
     latest: [{ start: { order: 'desc' } }, { _key: { order: 'desc' } }],
     asc: [{ rate: { order: 'asc' } }, { 'alpa>_count': { order: 'desc' } }, { start: { order: 'desc' } }],
@@ -274,6 +279,14 @@ dashboardElasticsearchRepository.presenceEvents = async (filters, { sort, from, 
         query: buildQuery(filters),
         aggs: {
             total: { cardinality: { field: 'eventId', precision_threshold: EVENT_CANDIDATES } },
+            // rekap per tingkat penyelenggara (seluruh periode, tidak ikut paging)
+            byLevel: {
+                filters: { filters: eventLevelFilters, other_bucket_key: 'other' },
+                aggs: {
+                    events: { cardinality: { field: 'eventId', precision_threshold: EVENT_CANDIDATES } },
+                    status: { terms: { field: 'presenceStatus', size: 10 } },
+                },
+            },
             events: {
                 terms: { field: 'eventId', size: EVENT_CANDIDATES },
                 aggs: {

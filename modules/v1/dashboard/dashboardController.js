@@ -30,6 +30,13 @@ const parseIntInRange = (value, fallback, min, max, message) => {
     return number
 }
 
+// grade boleh lebih dari satu, dipisah koma: grade=CR1,CR2. Diurutkan supaya kunci cache stabil.
+const parseGrades = (query, invalid) => {
+    const grades = [...new Set((optionalText(query.grade) ?? '').split(',').map((item) => item.trim()).filter(Boolean))]
+    if (grades.some((item) => !GRADES.includes(item))) throwError(invalid, 400)
+    return grades.length ? grades.sort((a, b) => GRADES.indexOf(a) - GRADES.indexOf(b)) : undefined
+}
+
 // Default: 30 hari terakhir sampai hari ini (WIB).
 const parseCommonQuery = (query, event) => {
     const invalid = event.message.failed.invalidData
@@ -42,10 +49,7 @@ const parseCommonQuery = (query, event) => {
     const days = dashboardService.daysBetween(startDate, endDate)
     if (days < 1 || days > MAX_RANGE_DAYS) throwError(event.message.failed.invalidDate, 400)
 
-    // grade boleh lebih dari satu, dipisah koma: grade=CR1,CR2. Diurutkan supaya kunci cache stabil.
-    const grades = [...new Set((optionalText(query.grade) ?? '').split(',').map((item) => item.trim()).filter(Boolean))]
-    if (grades.some((item) => !GRADES.includes(item))) throwError(invalid, 400)
-    const grade = grades.length ? grades.sort((a, b) => GRADES.indexOf(a) - GRADES.indexOf(b)) : undefined
+    const grade = parseGrades(query, invalid)
 
     // Tingkat penyelenggara kegiatan, boleh lebih dari satu: eventLevel=PPD,PPK.
     const eventLevels = [...new Set((optionalText(query.eventLevel) ?? '').split(',').map((item) => item.trim().toUpperCase()).filter(Boolean))]
@@ -102,7 +106,7 @@ dashboardController.presenceGenerus = asyncHandler(async (req, res) => {
 })
 
 // @desc    events in the period with attendance of generus in scope, paginated
-// @route   GET /dashboards/presences/events?startDate=&endDate=&ppd=&ppk=&grade=CR1,CR2&eventLevel=PPD,PPK&sort=latest|asc|desc&page=1&size=20
+// @route   GET /dashboards/presences/events?startDate=&endDate=&ppd=&ppk=&grade=CR1,CR2&eventLevel=PPD,PPK&organizer=&sort=latest|asc|desc&page=1&size=20
 // @access  Protect, Admin (including viewer)
 dashboardController.presenceEvents = asyncHandler(async (req, res) => {
     const event = eventConstant.dashboard.presenceEvents
@@ -115,8 +119,55 @@ dashboardController.presenceEvents = asyncHandler(async (req, res) => {
     params.sort = sort
     params.page = parseIntInRange(req.query.page, 1, 1, 10000, invalid)
     params.size = parseIntInRange(req.query.size, 20, 1, 100, invalid)
+    // nama organisasi penyelenggara: hanya menyaring daftar kegiatan (rekap per tingkat/penyelenggara tetap utuh)
+    params.organizer = optionalText(req.query.organizer)
 
     const data = await dashboardService.getPresenceEvents(req.auth.data, params)
+    res.json({ data })
+    logger({ req, status: loggerStatusConstant.SUCCESS })
+})
+
+// @desc    monthly material target completion of generus in scope (per grade, category, organization), generus paginated
+// @route   GET /dashboards/completions?month=1-12&year=&ppd=&ppk=&grade=CR1,CR2&sort=asc|desc&page=1&size=20
+// @access  Protect, Admin (including viewer)
+dashboardController.completion = asyncHandler(async (req, res) => {
+    const event = eventConstant.dashboard.completion
+    req.event = event.event
+    const invalid = event.message.failed.invalidData
+
+    // default: bulan berjalan (WIB)
+    const [currentYear, currentMonth] = dashboardService.todayWib().split('-').map(Number)
+    const sort = optionalText(req.query.sort) ?? 'asc'
+    if (!SORTS.includes(sort)) throwError(invalid, 400)
+    const params = {
+        month: parseIntInRange(req.query.month, currentMonth, 1, 12, invalid),
+        year: parseIntInRange(req.query.year, currentYear, 2000, 2100, invalid),
+        ppd: optionalText(req.query.ppd),
+        ppk: optionalText(req.query.ppk),
+        grade: parseGrades(req.query, invalid),
+        sort,
+        page: parseIntInRange(req.query.page, 1, 1, 10000, invalid),
+        size: parseIntInRange(req.query.size, 20, 1, 100, invalid),
+    }
+
+    const data = await dashboardService.getCompletionDashboard(req.auth.data, params)
+    res.json({ data })
+    logger({ req, status: loggerStatusConstant.SUCCESS })
+})
+
+// @desc    monthly material target completion trend (last 12 target months up to the current month), overall & per grade group
+// @route   GET /dashboards/completions/trend?ppd=&ppk=&grade=CR1,CR2
+// @access  Protect, Admin (including viewer)
+dashboardController.completionTrend = asyncHandler(async (req, res) => {
+    const event = eventConstant.dashboard.completionTrend
+    req.event = event.event
+    const params = {
+        ppd: optionalText(req.query.ppd),
+        ppk: optionalText(req.query.ppk),
+        grade: parseGrades(req.query, event.message.failed.invalidData),
+    }
+
+    const data = await dashboardService.getCompletionTrend(req.auth.data, params)
     res.json({ data })
     logger({ req, status: loggerStatusConstant.SUCCESS })
 })

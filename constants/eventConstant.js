@@ -816,6 +816,26 @@ const eventConstant = {
 				},
 			},
 		},
+		completion: {
+			event: 'dashboard-completion',
+			message: {
+				success: 'berhasil.',
+				failed: {
+					invalidData: 'data parameter tidak valid.',
+					unavailable: 'data capaian sedang tidak tersedia.',
+				},
+			},
+		},
+		completionTrend: {
+			event: 'dashboard-completion-trend',
+			message: {
+				success: 'berhasil.',
+				failed: {
+					invalidData: 'data parameter tidak valid.',
+					unavailable: 'data tren capaian sedang tidak tersedia.',
+				},
+			},
+		},
 	},
 }
 

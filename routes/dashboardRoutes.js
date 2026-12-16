@@ -11,5 +11,9 @@ router.route('/presences/generus')
     .get(protect, adminOrViewer, dashboardController.presenceGenerus)
 router.route('/presences/events')
     .get(protect, adminOrViewer, dashboardController.presenceEvents)
+router.route('/completions')
+    .get(protect, adminOrViewer, dashboardController.completion)
+router.route('/completions/trend')
+    .get(protect, adminOrViewer, dashboardController.completionTrend)
 
 module.exports = router

@@ -6,6 +6,8 @@ const { makeRedisKey } = require('../../../utils/stringUtils')
 const Redis = require('../../../pkg/redis')
 const logger = require('../../../pkg/logger')
 const dashboardElasticsearchRepository = require('./dashboardElasticsearchRepository')
+const dashboardCompletionRepository = require('./dashboardCompletionRepository')
+const dashboardOrganizationRepository = require('./dashboardOrganizationRepository')
 
 const dashboardService = {}
 
@@ -168,8 +170,9 @@ dashboardService.getPresenceDashboard = async (session, params) => {
     const views = organizationViewsFor(scope)
     const heatmapInterval = heatmapIntervalFor(period.startDate, period.endDate)
 
-    // Versi kunci cache dinaikkan setiap bentuk respons berubah (v8: jumlah kegiatan per jenjang & jenis kelamin).
-    const cacheKey = makeRedisKey('dashboard-presence-v8', {
+    // Versi kunci cache dinaikkan setiap bentuk respons berubah (v8: jumlah kegiatan per jenjang & jenis kelamin;
+    // v9: desa/kelompok yang belum mengadakan kegiatan).
+    const cacheKey = makeRedisKey('dashboard-presence-v9', {
         ...scope, ppdIn: scope.ppdIn?.join('|'), ...period, grade: params.grade?.join('|'), eventLevel: params.eventLevel?.join('|'), interval,
     })
 
@@ -181,6 +184,11 @@ dashboardService.getPresenceDashboard = async (session, params) => {
 
         const summary = summarize(current.status)
         const previousSummary = summarize(before.status)
+        const organizersWithoutEvents = withoutEvents(
+            current.organizers,
+            params.eventLevel ?? dashboardElasticsearchRepository.EVENT_LEVELS,
+            await organizationsInScope(event, scope),
+        )
         const delta = summary.attendanceRate !== null && previousSummary.attendanceRate !== null
             ? round1(summary.attendanceRate - previousSummary.attendanceRate)
             : null
@@ -218,6 +226,7 @@ dashboardService.getPresenceDashboard = async (session, params) => {
             eventsByGradeGroup: Object.fromEntries(Object.entries(current.byGradeGroup?.buckets ?? {})
                 .map(([id, bucket]) => [id, bucket.events?.value ?? 0])),
             byGender: withPreviousRate(bucketRows(current.byGender, 'gender'), bucketRows(before.byGender, 'gender'), (row) => row.gender),
+            organizersWithoutEvents,
             generatedAt: new Date().toISOString(),
         }
     })
@@ -293,6 +302,85 @@ dashboardService.getPresenceGenerus = async (session, params) => {
     })
 }
 
+// ---- kegiatan per penyelenggara ----
+
+const organizationsCached = (event) => cached(makeRedisKey('dashboard-organizations-v1', {}), async () => {
+    try {
+        return await dashboardOrganizationRepository.findPpdPpk()
+    } catch (error) {
+        logger.error({ event: event.event, status: 'FAILED', operation: 'postgres-query', message: error.message || error.name })
+        return null
+    }
+})
+
+// Desa & kelompok di cakupan; null kalau daftar organisasi gagal dimuat (rekap tetap tampil tanpa baris 0).
+const organizationsInScope = async (event, scope) => {
+    const organizations = await organizationsCached(event)
+    if (!organizations) return null
+    const ppks = organizations.filter((org) => Number(org.level) === organizationLevelsConstant.ppk)
+    const inScope = (org) => (!scope.ppd || org.ppd === scope.ppd) && (!scope.ppdIn?.length || scope.ppdIn.includes(org.ppd))
+    const scopedPpks = ppks.filter((org) => inScope(org) && (!scope.ppk || org.name === scope.ppk))
+    const ppdNames = new Set(scope.ppk ? scopedPpks.map((org) => org.ppd) : [])
+    return {
+        all: organizations,
+        PPD: organizations.filter((org) => Number(org.level) === organizationLevelsConstant.ppd
+            && (scope.ppk ? ppdNames.has(org.name) : inScope(org))),
+        PPK: scopedPpks,
+    }
+}
+
+// Satu daftar per tingkat yang ditampilkan: penyelenggara yang punya kegiatan (dari agregasi ES) +
+// desa/kelompok di cakupan yang belum mengadakan kegiatan (events 0). Urut kegiatan terbanyak.
+// Catatan: kegiatan dihitung dari kehadiran generus di cakupan & filter, sama seperti daftar kegiatan.
+const buildOrganizerRows = (organizerAgg, shownLevels, scope, organizations) => {
+    const ppdOf = new Map((organizations?.all ?? []).map((org) => [org.name, org.ppd]))
+    const byOrganizer = Object.fromEntries(shownLevels.map((level) => [level, new Map()]))
+    ;(organizerAgg?.buckets ?? []).forEach((bucket) => {
+        const level = dashboardElasticsearchRepository.EVENT_LEVELS.find((item) => bucket.key.startsWith(`${item} `))
+        if (!byOrganizer[level]) return
+        byOrganizer[level].set(bucket.key, {
+            name: bucket.key,
+            ppd: level === 'PPK' ? ppdOf.get(bucket.key) ?? null : null,
+            events: bucket.events.value,
+            generus: bucket.generus.value,
+            ...summarize(bucket.status),
+        })
+    })
+    ;['PPD', 'PPK'].forEach((level) => {
+        if (!byOrganizer[level]) return
+        ;(organizations?.[level] ?? []).forEach((org) => {
+            if (byOrganizer[level].has(org.name)) return
+            byOrganizer[level].set(org.name, {
+                name: org.name,
+                ppd: level === 'PPK' ? org.ppd ?? null : null,
+                events: 0,
+                generus: 0,
+                ...summarize(null),
+            })
+        })
+    })
+    return Object.fromEntries(Object.entries(byOrganizer).map(([level, rows]) => [
+        level,
+        [...rows.values()].sort((a, b) => b.events - a.events
+            || (b.attendanceRate ?? -1) - (a.attendanceRate ?? -1) || a.name.localeCompare(b.name)),
+    ]))
+}
+
+// Desa & kelompok di cakupan yang belum mengadakan kegiatan (tidak ada kegiatan dengan kehadiran generus
+// di cakupan & filter): { PPD: { total, rows: [{ name, ppd }] }, PPK: {...} }. Tingkat yang tidak dipilih di
+// filter penyelenggara bernilai null (kegiatannya memang tidak dihitung); null juga kalau daftar organisasi gagal dimuat.
+const withoutEvents = (organizerAgg, shownLevels, organizations) => {
+    const withEventNames = new Set((organizerAgg?.buckets ?? []).map((bucket) => bucket.key))
+    return Object.fromEntries(['PPD', 'PPK'].map((level) => {
+        if (!organizations || !shownLevels.includes(level)) return [level, null]
+        const all = organizations[level]
+        return [level, {
+            total: all.length,
+            rows: all.filter((org) => !withEventNames.has(org.name)).map((org) => ({ name: org.name, ppd: org.ppd ?? null })),
+        }]
+    }))
+}
+
 // params: { startDate, endDate, ppd, ppk, grade, sort, page, size }
 dashboardService.getPresenceEvents = async (session, params) => {
     const event = eventConstant.dashboard.presenceEvents
@@ -302,18 +390,20 @@ dashboardService.getPresenceEvents = async (session, params) => {
     const period = { startDate: params.startDate, endDate: params.endDate }
     const options = { sort: params.sort, page: params.page, size: params.size }
 
-    const cacheKey = makeRedisKey('dashboard-presence-events-v2', {
+    const cacheKey = makeRedisKey('dashboard-presence-events-v4', {
         ...scope, ppdIn: scope.ppdIn?.join('|'), ...period, grade: params.grade?.join('|'), eventLevel: params.eventLevel?.join('|'), ...options,
+        organizer: params.organizer,
     })
 
     return cached(cacheKey, async () => {
         const filters = toFilters(scope, period, params)
         const result = await queryElasticsearch(event, () => dashboardElasticsearchRepository.presenceEvents(filters, {
+            organizer: params.organizer,
             sort: options.sort,
             from: (options.page - 1) * options.size,
             size: options.size,
         }))
-        const buckets = result.events?.buckets ?? []
+        const buckets = result.list?.events?.buckets ?? []
         const infos = await queryElasticsearch(event, () => dashboardElasticsearchRepository.presenceEventInfos(
             filters, buckets.map((bucket) => bucket.key),
         ))
@@ -336,7 +426,7 @@ dashboardService.getPresenceEvents = async (session, params) => {
                 attendanceRate: total ? round1((hadir / total) * 100) : null,
             }
         })
-        const total = result.total?.value ?? 0
+        const total = result.list?.total?.value ?? 0
 
         // Rekap per penyelenggara: tingkat yang tidak dipilih di filter tidak ditampilkan;
         // "other" (nama organisasi tanpa awalan tingkat) hanya kalau ada isinya.
@@ -350,14 +440,286 @@ dashboardService.getPresenceEvents = async (session, params) => {
             }))
             .filter((row) => row.level !== 'other' || row.events > 0)
 
+        const byOrganizer = buildOrganizerRows(result.byOrganizer, shownLevels, scope, await organizationsInScope(event, scope))
+
         return {
             scope: { level: scope.level, ppd: scope.ppd ?? null, ppk: scope.ppk ?? null, grade: params.grade ?? null, eventLevel: params.eventLevel ?? null },
+            organizer: params.organizer ?? null,
             period,
             ...options,
             total,
             byLevel,
+            byOrganizer,
             hasNextPage: options.page * options.size < total && data.length === options.size,
             data,
+            generatedAt: new Date().toISOString(),
+        }
+    })
+}
+
+// ---- capaian target materi (Postgres) ----
+
+// Urutan sama dengan students.grade (0 = Paud/TK ... 16 = PN4).
+const GRADE_LABELS = ['Paud/TK', 'CR1', 'CR2', 'CR3', 'CR4', 'CR5', 'CR6', 'PR1', 'PR2', 'PR3', 'RM1', 'RM2', 'RM3', 'PN1', 'PN2', 'PN3', 'PN4']
+dashboardService.GRADE_LABELS = GRADE_LABELS
+const GRADE_GROUP_OF = Object.fromEntries(Object.entries(dashboardElasticsearchRepository.GRADE_GROUPS)
+    .flatMap(([id, grades]) => grades.map((grade) => [grade, id])))
+const COMPLETION_THRESHOLD = 60
+
+const queryDatabase = async (event, task) => {
+    try {
+        return await task()
+    } catch (error) {
+        logger.error({
+            event: event.event,
+            status: 'FAILED',
+            operation: 'postgres-query',
+            message: error.message || error.name,
+        })
+        throwError(event.message.failed.unavailable, 503)
+    }
+}
+
+// Rata-rata capaian per generus (bukan total materi tercapai ÷ total target): jumlah target antar
+// jenjang sangat timpang (CR belasan materi, PN ribuan), jadi tiap generus dihitung setara.
+const completionGroup = (users) => {
+    const counted = users.filter((user) => user.completionRate !== null)
+    const sum = counted.reduce((total, user) => total + user.completionRate, 0)
+    return {
+        generus: users.length,
+        withTarget: counted.length,
+        completionRate: counted.length ? round1(sum / counted.length) : null,
+        // jumlah generus yang sudah menyelesaikan semua target / mencapai ambang
+        complete: counted.filter((user) => user.completed >= user.targeted).length,
+        aboveThreshold: counted.filter((user) => user.completionRate >= COMPLETION_THRESHOLD).length,
+        // punya target tapi belum mencentang satu pun
+        notStarted: counted.filter((user) => user.completed === 0).length,
+    }
+}
+
+const groupUsers = (users, keyOf) => {
+    const groups = new Map()
+    users.forEach((user) => {
+        const key = keyOf(user)
+        if (!groups.has(key)) groups.set(key, [])
+        groups.get(key).push(user)
+    })
+    return groups
+}
+
+// nama sebagai pembanding terakhir supaya urutan tetap (baris dari database tidak berurutan)
+const byCompletionAsc = (a, b) => (a.completionRate ?? 101) - (b.completionRate ?? 101) || b.generus - a.generus
+    || `${a.ppd ?? ''}/${a.name}`.localeCompare(`${b.ppd ?? ''}/${b.name}`)
+
+// userRows: satu baris per generus (targeted & completed bulan itu); categoryRows: ringkasan per kategori
+// dari database (generus, targeted, rateSum). Lihat dashboardCompletionRepository.targetCompletionRows.
+const buildCompletionDashboard = (userRows, categoryRows) => {
+    const userMap = new Map()
+    userRows.forEach((row) => {
+        if (userMap.has(row.userId)) return
+        userMap.set(row.userId, {
+            userId: Number(row.userId),
+            userName: row.name,
+            gender: row.gender,
+            grade: GRADE_LABELS[row.grade] ?? null,
+            ppd: row.ppd,
+            ppk: row.ppk,
+            targeted: row.targeted,
+            completed: row.completed,
+        })
+    })
+    const users = [...userMap.values()].map((user) => ({
+        ...user,
+        completionRate: user.targeted ? round1((user.completed / user.targeted) * 100) : null,
+    }))
+
+    const rowsBy = (keyOf, toRow) => [...groupUsers(users, keyOf)]
+        .filter(([key]) => key !== null && key !== undefined)
+        .map(([key, members]) => ({ ...toRow(key, members), ...completionGroup(members) }))
+
+    // target per generus di satu kelas selalu sama (target ditentukan per kelas)
+    const byGrade = rowsBy((user) => user.grade, (grade, members) => ({
+        grade,
+        targetPerGenerus: members[0].targeted,
+    }))
+
+    return {
+        summary: completionGroup(users),
+        threshold: COMPLETION_THRESHOLD,
+        byGrade,
+        byGradeGroup: rowsBy((user) => GRADE_GROUP_OF[user.grade] ?? 'other', (id) => ({ id })),
+        byGender: rowsBy((user) => user.gender, (gender) => ({ gender })),
+        byPpd: rowsBy((user) => user.ppd, (name) => ({ name })).sort(byCompletionAsc),
+        byPpk: rowsBy((user) => (user.ppk ? `${user.ppd}/${user.ppk}` : null), (key, members) => ({ name: members[0].ppk, ppd: members[0].ppd }))
+            .sort(byCompletionAsc),
+        byCategory: categoryRows
+            .map((category) => ({
+                subject: category.subject,
+                category: category.category,
+                generus: category.generus,
+                targetPerGenerus: round1(category.targeted / category.generus),
+                completionRate: round1(category.rateSum / category.generus),
+            }))
+            .sort((a, b) => a.subject.localeCompare(b.subject) || a.category.localeCompare(b.category)),
+        users,
+    }
+}
+
+// Bulan sebelum month/year (Januari -> Desember tahun lalu).
+const previousTargetMonth = ({ month, year }) => (month === 1 ? { month: 12, year: year - 1 } : { month: month - 1, year })
+
+// Tambahkan previousCompletionRate ke tiap baris dari hasil bulan sebelumnya (null kalau tidak ada).
+const withPreviousCompletion = (rows, previousRows, keyOf) => {
+    const previousRates = new Map((previousRows ?? []).map((row) => [keyOf(row), row.completionRate]))
+    return rows.map((row) => ({ ...row, previousCompletionRate: previousRates.get(keyOf(row)) ?? null }))
+}
+
+const compareCompletion = (current, previous) => ({
+    ...current,
+    previous: {
+        ...previous.target,
+        completionRate: previous.summary.completionRate,
+        withTarget: previous.summary.withTarget,
+        complete: previous.summary.complete,
+        aboveThreshold: previous.summary.aboveThreshold,
+        notStarted: previous.summary.notStarted,
+    },
+    byGrade: withPreviousCompletion(current.byGrade, previous.byGrade, (row) => row.grade),
+    byGradeGroup: withPreviousCompletion(current.byGradeGroup, previous.byGradeGroup, (row) => row.id),
+    byGender: withPreviousCompletion(current.byGender, previous.byGender, (row) => row.gender),
+    byPpd: withPreviousCompletion(current.byPpd, previous.byPpd, (row) => row.name),
+    byPpk: withPreviousCompletion(current.byPpk, previous.byPpk, ppkKey),
+    byCategory: withPreviousCompletion(current.byCategory, previous.byCategory, (row) => `${row.subject}/${row.category}`),
+    users: withPreviousCompletion(current.users, previous.users, (row) => row.userId),
+})
+
+// Generus tanpa target diletakkan paling akhir di kedua urutan.
+const sortCompletionUsers = (users, sort) => [...users].sort((a, b) => {
+    if (a.completionRate === null || b.completionRate === null) return (a.completionRate === null) - (b.completionRate === null)
+    const diff = sort === 'desc' ? b.completionRate - a.completionRate : a.completionRate - b.completionRate
+    return diff || (a.userName ?? '').localeCompare(b.userName ?? '') || a.userId - b.userId
+})
+
+// params: { month, year, ppd, ppk, grade (label kelas), sort, page, size }
+// Periode & penyelenggara kegiatan tidak berlaku: capaian memakai target bulan month/year.
+dashboardService.getCompletionDashboard = async (session, params) => {
+    const event = eventConstant.dashboard.completion
+    const scope = resolveScope(session, params)
+    const target = { month: params.month, year: params.year }
+    const previousTarget = previousTargetMonth(target)
+
+    // v3: perbandingan dengan bulan sebelumnya; v4: hasil query diringkas per generus & kategori
+    const cacheKey = makeRedisKey('dashboard-completion-v4', {
+        ...scope, ppdIn: scope.ppdIn?.join('|'), ...target, grade: params.grade?.join('|'),
+    })
+
+    const dashboard = await cached(cacheKey, async () => {
+        const scopeFilters = {
+            ppd: scope.ppd,
+            ppk: scope.ppk,
+            ppdIn: scope.ppdIn,
+            grades: params.grade?.map((grade) => GRADE_LABELS.indexOf(grade)),
+        }
+        const [rows, targetMaterials] = await queryDatabase(event, () => Promise.all([
+            dashboardCompletionRepository.targetCompletionRows({ ...scopeFilters, periods: [target, previousTarget] }),
+            dashboardCompletionRepository.countTargetMaterials(target),
+        ]))
+        const userRows = rows.filter((row) => row.kind === 'user')
+        // generus tanpa target di bulan itu tetap dihitung (completionRate null), seperti kelas tanpa target
+        const rowsFor = ({ month, year }) => {
+            const period = year * 100 + month
+            const own = new Map(userRows.filter((row) => row.period === period).map((row) => [row.userId, row]))
+            userRows.forEach((row) => {
+                if (!own.has(row.userId)) own.set(row.userId, { ...row, period: null, targeted: 0, completed: 0 })
+            })
+            return [[...own.values()], rows.filter((row) => row.kind === 'category' && row.period === period)]
+        }
+        const current = buildCompletionDashboard(...rowsFor(target))
+        const previous = { ...buildCompletionDashboard(...rowsFor(previousTarget)), target: previousTarget }
+        return { ...compareCompletion(current, previous), targetMaterials, generatedAt: new Date().toISOString() }
+    })
+
+    // daftar bulan bertarget sama untuk semua cakupan & filter
+    const targetMonths = await targetMonthsCached(event)
+
+    const views = organizationViewsFor(scope)
+    const { users, byPpd, byPpk, ...rest } = dashboard
+    const sorted = sortCompletionUsers(users, params.sort)
+    const from = (params.page - 1) * params.size
+    return {
+        scope: { level: scope.level, ppd: scope.ppd ?? null, ppk: scope.ppk ?? null, grade: params.grade ?? null },
+        target,
+        targetMonths,
+        ...rest,
+        byPpd: views.ppd ? byPpd : null,
+        byPpk: views.ppk ? byPpk : null,
+        generus: {
+            sort: params.sort,
+            page: params.page,
+            size: params.size,
+            total: sorted.length,
+            hasNextPage: from + params.size < sorted.length,
+            data: sorted.slice(from, from + params.size),
+        },
+    }
+}
+
+const TREND_MONTHS = 12
+
+const targetMonthsCached = (event) => cached(makeRedisKey('dashboard-completion-months-v1', {}), () => queryDatabase(event, async () => (
+    (await dashboardCompletionRepository.targetMonths()).map((row) => ({ month: Number(row.month), year: Number(row.year) }))
+)))
+
+// Gabungkan baris per bulan × kelas jadi satu ringkasan (rata-rata capaian per generus).
+const trendPoint = (rows) => {
+    const withTarget = rows.reduce((total, row) => total + row.withTarget, 0)
+    const rateSum = rows.reduce((total, row) => total + row.rateSum, 0)
+    return {
+        withTarget,
+        completionRate: withTarget ? round1(rateSum / withTarget) : null,
+        complete: rows.reduce((total, row) => total + row.complete, 0),
+    }
+}
+
+// params: { ppd, ppk, grade (label kelas) }
+// Tren capaian: TREND_MONTHS bulan bertarget terakhir sampai bulan berjalan (WIB), lama ke baru.
+// Tiap titik = rata-rata capaian per generus terhadap target bulan itu (sama dengan angka ringkasan
+// tab Capaian untuk bulan tersebut), plus per jenjang.
+dashboardService.getCompletionTrend = async (session, params) => {
+    const event = eventConstant.dashboard.completionTrend
+    const scope = resolveScope(session, params)
+    const [currentYear, currentMonth] = dashboardService.todayWib().split('-').map(Number)
+    const until = currentYear * 100 + currentMonth
+    const months = (await targetMonthsCached(event))
+        .filter(({ month, year }) => year * 100 + month <= until)
+        .slice(0, TREND_MONTHS)
+        .reverse()
+
+    const cacheKey = makeRedisKey('dashboard-completion-trend-v1', {
+        ...scope, ppdIn: scope.ppdIn?.join('|'), grade: params.grade?.join('|'),
+        months: months.map(({ month, year }) => year * 100 + month).join('|'),
+    })
+    return cached(cacheKey, async () => {
+        const rows = months.length
+            ? await queryDatabase(event, () => dashboardCompletionRepository.completionTrendRows({
+                ppd: scope.ppd,
+                ppk: scope.ppk,
+                ppdIn: scope.ppdIn,
+                grades: params.grade?.map((grade) => GRADE_LABELS.indexOf(grade)),
+                periods: months,
+            }))
+            : []
+        const trend = months.map(({ month, year }) => {
+            const periodRows = rows.filter((row) => row.period === year * 100 + month)
+            const byGradeGroup = Object.fromEntries(Object.keys(dashboardElasticsearchRepository.GRADE_GROUPS).map((id) => [
+                id,
+                trendPoint(periodRows.filter((row) => GRADE_GROUP_OF[GRADE_LABELS[row.grade]] === id)),
+            ]))
+            return { month, year, ...trendPoint(periodRows), byGradeGroup }
+        })
+        return {
+            scope: { level: scope.level, ppd: scope.ppd ?? null, ppk: scope.ppk ?? null, grade: params.grade ?? null },
+            trend,
             generatedAt: new Date().toISOString(),
         }
     })

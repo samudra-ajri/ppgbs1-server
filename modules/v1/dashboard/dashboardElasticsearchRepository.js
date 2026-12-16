@@ -55,6 +55,7 @@ const GRADE_GROUPS = {
 }
 const generusAgg = { cardinality: { field: 'userId' } }
 const eventsAgg = { cardinality: { field: 'eventId' } }
+dashboardElasticsearchRepository.GRADE_GROUPS = GRADE_GROUPS
 const gradeGroupFilters = Object.fromEntries(Object.entries(GRADE_GROUPS).map(([id, grades]) => [id, { terms: { userGrade: grades } }]))
 
 const organizationMetrics = {
@@ -90,6 +91,8 @@ dashboardElasticsearchRepository.presenceOverview = async (filters, options) => 
             aggs: { generus: generusAgg, events: eventsAgg },
         },
         byGender: { terms: { field: 'userGander', size: 5 }, aggs: { status: statusAgg, generus: generusAgg, events: eventsAgg } },
+        // nama penyelenggara yang punya kegiatan (untuk desa/kelompok yang belum mengadakan kegiatan)
+        organizers: { terms: { field: 'eventOrganizationName', size: ORGANIZER_CANDIDATES } },
     }
 
     // Per desa, dan per kelompok di dalam desanya (nama kelompok bisa sama di desa berbeda).
@@ -266,19 +269,21 @@ const EVENT_LEVELS = ['PPG', 'PPD', 'PPK']
 dashboardElasticsearchRepository.EVENT_LEVELS = EVENT_LEVELS
 const eventLevelFilters = Object.fromEntries(EVENT_LEVELS.map((level) => [level, { prefix: { eventOrganizationName: `${level} ` } }]))
 
+const ORGANIZER_CANDIDATES = 500
+
 const EVENT_SORTS = {
     latest: [{ start: { order: 'desc' } }, { _key: { order: 'desc' } }],
     asc: [{ rate: { order: 'asc' } }, { 'alpa>_count': { order: 'desc' } }, { start: { order: 'desc' } }],
     desc: [{ rate: { order: 'desc' } }, { 'hadir>_count': { order: 'desc' } }, { start: { order: 'desc' } }],
 }
 
-dashboardElasticsearchRepository.presenceEvents = async (filters, { sort, from, size }) => {
+// organizer: nama penyelenggara; kalau diisi, hanya total & daftar kegiatan (agregasi "list") yang disaring.
+dashboardElasticsearchRepository.presenceEvents = async (filters, { sort, from, size, organizer }) => {
     const response = await esClient.search({
         index: PRESENCE_INDEX,
         size: 0,
         query: buildQuery(filters),
         aggs: {
-            total: { cardinality: { field: 'eventId', precision_threshold: EVENT_CANDIDATES } },
             // rekap per tingkat penyelenggara (seluruh periode, tidak ikut paging)
             byLevel: {
                 filters: { filters: eventLevelFilters, other_bucket_key: 'other' },
@@ -287,20 +292,35 @@ dashboardElasticsearchRepository.presenceEvents = async (filters, { sort, from, 
                     status: { terms: { field: 'presenceStatus', size: 10 } },
                 },
             },
-            events: {
-                terms: { field: 'eventId', size: EVENT_CANDIDATES },
+            // rekap per organisasi penyelenggara (nama diawali PPG/PPD/PPK), seluruh periode
+            byOrganizer: {
+                terms: { field: 'eventOrganizationName', size: ORGANIZER_CANDIDATES },
                 aggs: {
-                    start: { min: { field: 'eventStartDate' } },
-                    alpa: { filter: { term: { presenceStatus: presenceStatusConstant.ALPA } } },
-                    izin: { filter: { term: { presenceStatus: presenceStatusConstant.IZIN } } },
-                    hadir: { filter: { term: { presenceStatus: presenceStatusConstant.HADIR } } },
-                    rate: {
-                        bucket_script: {
-                            buckets_path: { hadir: 'hadir>_count', total: '_count' },
-                            script: 'params.total > 0 ? params.hadir * 100.0 / params.total : 0',
+                    events: { cardinality: { field: 'eventId', precision_threshold: EVENT_CANDIDATES } },
+                    generus: { cardinality: { field: 'userId' } },
+                    status: { terms: { field: 'presenceStatus', size: 10 } },
+                },
+            },
+            list: {
+                filter: organizer ? { term: { eventOrganizationName: organizer } } : { match_all: {} },
+                aggs: {
+                    total: { cardinality: { field: 'eventId', precision_threshold: EVENT_CANDIDATES } },
+                    events: {
+                        terms: { field: 'eventId', size: EVENT_CANDIDATES },
+                        aggs: {
+                            start: { min: { field: 'eventStartDate' } },
+                            alpa: { filter: { term: { presenceStatus: presenceStatusConstant.ALPA } } },
+                            izin: { filter: { term: { presenceStatus: presenceStatusConstant.IZIN } } },
+                            hadir: { filter: { term: { presenceStatus: presenceStatusConstant.HADIR } } },
+                            rate: {
+                                bucket_script: {
+                                    buckets_path: { hadir: 'hadir>_count', total: '_count' },
+                                    script: 'params.total > 0 ? params.hadir * 100.0 / params.total : 0',
+                                },
+                            },
+                            page: { bucket_sort: { sort: EVENT_SORTS[sort], from, size } },
                         },
                     },
-                    page: { bucket_sort: { sort: EVENT_SORTS[sort], from, size } },
                 },
             },
         },
